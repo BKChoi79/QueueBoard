@@ -1,0 +1,17 @@
+{
+  "name": "Queueboard",
+  "short_name": "Queueboard",
+  "description": "로컬 AI 작업 관제 보드",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffed91",
+  "theme_color": "#ffed91",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
