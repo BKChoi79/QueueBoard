@@ -148,6 +148,37 @@ public sealed class BoardServer : IDisposable
                     return;
                 }
 
+                if (path == "/api/local-image")
+                {
+                    string rawRel = (req.QueryString["path"] ?? "").Trim().Trim('"', '\'');
+                    string proj = (req.QueryString["project"] ?? "").Trim();
+                    string dir = (req.QueryString["dir"] ?? "").Trim();
+                    string? resolved = ResolveLocalImagePath(rawRel, proj, dir);
+                    if (resolved == null || !File.Exists(resolved))
+                    {
+                        res.StatusCode = 404;
+                        res.Close();
+                        return;
+                    }
+
+                    string ext = Path.GetExtension(resolved).ToLowerInvariant();
+                    string mime = ext switch
+                    {
+                        ".jpg" or ".jpeg" => "image/jpeg",
+                        ".webp" => "image/webp",
+                        ".gif" => "image/gif",
+                        _ => "image/png"
+                    };
+                    byte[] imgBytes = await File.ReadAllBytesAsync(resolved).ConfigureAwait(false);
+                    res.StatusCode = 200;
+                    res.ContentType = mime;
+                    res.Headers["Cache-Control"] = "public, max-age=30";
+                    res.ContentLength64 = imgBytes.Length;
+                    await res.OutputStream.WriteAsync(imgBytes).ConfigureAwait(false);
+                    res.Close();
+                    return;
+                }
+
                 if (path.StartsWith("/api/attachment/", StringComparison.Ordinal))
                 {
                     string rest = path["/api/attachment/".Length..];
@@ -192,6 +223,26 @@ public sealed class BoardServer : IDisposable
 
             if (req.HttpMethod == "POST")
             {
+                if (path == "/api/open-local")
+                {
+                    using StreamReader openReader = new(req.InputStream, Encoding.UTF8);
+                    string openRaw = await openReader.ReadToEndAsync().ConfigureAwait(false);
+                    JsonObject openBody = JsonNode.Parse(openRaw) as JsonObject ?? new JsonObject();
+                    string rawTarget = (openBody["path"]?.GetValue<string>() ?? "").Trim().Trim('"', '\'', ',', '.');
+                    if (!string.IsNullOrWhiteSpace(rawTarget) && Path.IsPathRooted(rawTarget))
+                    {
+                        string full = Path.GetFullPath(rawTarget);
+                        if (File.Exists(full) || Directory.Exists(full))
+                        {
+                            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(full) { UseShellExecute = true });
+                            await WriteJsonAsync(res, 200, new JsonObject { ["ok"] = true }).ConfigureAwait(false);
+                            return;
+                        }
+                    }
+
+                    await WriteJsonAsync(res, 404, new JsonObject { ["error"] = "경로를 찾을 수 없습니다." }).ConfigureAwait(false);
+                    return;
+                }
                 string rawBody;
                 using (StreamReader reader = new(req.InputStream, Encoding.UTF8))
                 {
@@ -274,6 +325,46 @@ public sealed class BoardServer : IDisposable
         res.ContentLength64 = bytes.Length;
         await res.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
         res.Close();
+    }
+
+    private static string? ResolveLocalImagePath(string rawRel, string proj, string extraDir = "")
+    {
+        if (string.IsNullOrWhiteSpace(rawRel)) return null;
+        string ext = Path.GetExtension(rawRel).ToLowerInvariant();
+        if (ext is not (".png" or ".jpg" or ".jpeg" or ".webp" or ".gif")) return null;
+
+        string normalized = rawRel.Replace('/', Path.DirectorySeparatorChar);
+        if (Path.IsPathRooted(normalized))
+        {
+            return File.Exists(normalized) ? Path.GetFullPath(normalized) : null;
+        }
+
+        List<string> candidates = new();
+        if (!string.IsNullOrWhiteSpace(extraDir) && Directory.Exists(extraDir))
+        {
+            candidates.Add(Path.Combine(extraDir, normalized));
+        }
+
+        if (!string.IsNullOrWhiteSpace(proj) && Directory.Exists(proj))
+        {
+            candidates.Add(Path.Combine(proj, normalized));
+            candidates.Add(Path.Combine(proj, "Assets", "JigsawPuzzle", normalized));
+            candidates.Add(Path.Combine(proj, "Assets", normalized));
+        }
+
+        foreach (string c in candidates)
+        {
+            try
+            {
+                string full = Path.GetFullPath(c);
+                if (File.Exists(full)) return full;
+            }
+            catch
+            {
+            }
+        }
+
+        return null;
     }
 
     private static string ComputeEtag(string content)

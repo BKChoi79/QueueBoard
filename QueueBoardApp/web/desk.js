@@ -1,4 +1,5 @@
 let month,selected=0,leaf=0
+const FULL_PAGE_SIZE=10
 const two=n=>String(n).padStart(2,'0')
 const monthKey=d=>d.getFullYear()*12+d.getMonth()
 export function bookTurnDirection(target){
@@ -42,7 +43,7 @@ export function focusBookEntry(entries,entry){
   const d=new Date(c.diaryAt)
   return monthKey(d)===month&&d.getDate()===selected
  }).sort((a,b)=>b.diaryAt.localeCompare(a.diaryAt))
- leaf=Math.max(0,Math.floor(list.findIndex(c=>c.id===entry.id)/9))
+ leaf=Math.max(0,Math.floor(list.findIndex(c=>c.id===entry.id)/FULL_PAGE_SIZE))
 }
 function calendar(year,m,entries){
  const start=new Date(year,m,1).getDay()
@@ -65,7 +66,7 @@ function diary(entries,project,full,esc,icon){
  const y=Math.floor(month/12),m=month%12
  const matching=entries.filter(c=>monthKey(new Date(c.diaryAt))===month)
  const list=matching.filter(c=>!selected||new Date(c.diaryAt).getDate()===selected).sort((a,b)=>b.diaryAt.localeCompare(a.diaryAt))
- const size=full?9:5
+ const size=full?FULL_PAGE_SIZE:5
  const pages=Math.max(1,Math.ceil(list.length/size))
  leaf=Math.min(leaf,pages-1)
  const rows=list.slice(leaf*size,(leaf+1)*size).map(c=>{
@@ -191,55 +192,28 @@ function stickyTrashPanel(cards,{esc,icon}){
  const rows=discarded.map(c=>'<div class="sticky-trash-row"><div><strong>'+esc(c.title)+'</strong><small>P'+(c.priority||2)+' · 폐기한 기획</small></div><button type="button" data-sticky-restore="'+esc(c.id)+'">복구</button></div>').join('')
  return '<section class="sticky-trash-panel" aria-label="포스트잇 휴지통"><div class="sticky-trash-drop" data-sticky-trash-drop="1"><span class="bin-illustration" aria-hidden="true"><i></i></span><div><strong>포스트잇 휴지통 <b>'+discarded.length+'</b></strong><span>필요 없는 기획을 여기에 버리세요. 실행 중인 작업은 보호됩니다.</span></div></div><details id="sticky-trash-list"><summary>버린 포스트잇 보기 · '+discarded.length+'</summary><div class="sticky-trash-list">'+(rows||'<p>버린 포스트잇이 없어요.</p>')+'</div></details></section>'
 }
-function miniDiaryPanel(cards,entries,calMonth,calDate,kit){
- const {esc}=kit
+function recentDoneList(cards,entries){
  const map=new Map()
  for(const c of [...entries,...cards.filter(x=>x.status==='done'&&!x.archived)]){
    if(!map.has(c.id))map.set(c.id,c)
  }
- const doneList=[...map.values()].sort((a,b)=>String(b.diaryAt||b.updated||'').localeCompare(String(a.diaryAt||a.updated||'')))
+ return [...map.values()].sort((a,b)=>String(b.diaryAt||b.updated||'').localeCompare(String(a.diaryAt||a.updated||'')))
+}
+function miniDiaryPanel(doneList,kit){
+ const {esc}=kit
  const dateOf=c=>{
    const raw=c.diaryAt||c.updated||''
    const d=new Date(raw)
    if(Number.isNaN(d.getTime()))return ''
-   return `${d.getFullYear()}-${two(d.getMonth()+1)}-${two(d.getDate())}`
+   return `${two(d.getMonth()+1)}-${two(d.getDate())}`
  }
- const countByDay={}
- for(const c of doneList){const k=dateOf(c);if(k)countByDay[k]=(countByDay[k]||0)+1}
- const now=new Date()
- const [y,m]=(calMonth&&/^\d{4}-\d{2}$/.test(calMonth))?calMonth.split('-').map(Number):[now.getFullYear(),now.getMonth()+1]
- const firstDow=new Date(y,m-1,1).getDay()
- const lastDay=new Date(y,m,0).getDate()
- const prevD=new Date(y,m-2,1), nextD=new Date(y,m,1)
- const prevM=`${prevD.getFullYear()}-${two(prevD.getMonth()+1)}`
- const nextM=`${nextD.getFullYear()}-${two(nextD.getMonth()+1)}`
- const cells=[]
- for(let i=0;i<firstDow;i++)cells.push('<span class="cal-empty"></span>')
- for(let d=1;d<=lastDay;d++){
-   const key=`${y}-${two(m)}-${two(d)}`
-   const cnt=countByDay[key]||0
-   const cls='cal-day'+(cnt?' has-done':'')+(calDate===key?' selected':'')
-   cells.push(`<button type="button" class="${cls}" data-cal-day="${key}" title="${cnt?cnt+'건 완료':''}">${d}${cnt?'<i></i>':''}</button>`)
- }
- const filtered=calDate?doneList.filter(c=>dateOf(c)===calDate):doneList
- const rows=filtered.slice(0,30).map(c=>`<button type="button" class="done-row" data-card="${esc(c.id)}">
-   <span class="done-check">✓</span><span class="done-title">${esc(c.title)}</span><span class="done-date">${dateOf(c).slice(5)}</span></button>`).join('')
+ const rows=doneList.slice(0,30).map(c=>`<button type="button" class="done-row${c.diaryAt&&!c.diaryReadAt?' diary-entry-unread':''}" data-diary-open="${esc(c.id)}" title="${esc(c.title)}">
+   <span class="done-check">✓</span><span class="done-title">${esc(c.title)}</span><span class="done-date">${dateOf(c)}</span></button>`).join('')
  return `<div class="mini-diary">
-   <div class="mini-cal">
-     <div class="cal-head">
-       <button type="button" class="cal-nav" data-cal-month="${prevM}">◀</button>
-       <strong>${y}.${two(m)}</strong>
-       <button type="button" class="cal-nav" data-cal-month="${nextM}">▶</button>
-       <button type="button" class="cal-all${!calDate?' active':''}" data-cal-day="">전체</button>
-     </div>
-     <div class="cal-dow"><span>일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span>토</span></div>
-     <div class="cal-grid">${cells.join('')}</div>
-   </div>
-   <div class="done-head"><strong>${calDate?calDate+' 완료':'최근 완료'}</strong><span>${filtered.length}건</span></div>
    <div class="done-list">${rows||'<div class="done-empty">완료된 작업이 없어요.</div>'}</div>
  </div>`
 }
-export function renderDesk(cards,entries,project,full,kit,decisionCards=cards,manager=null,focus=false,selectedWorkId='',calMonth='',calDate='',sortByPriority=false){
+export function renderDesk(cards,entries,project,full,kit,decisionCards=cards,manager=null,focus=false,selectedWorkId='',sortByPriority=false){
  const {esc,icon}=kit
  const byPosition=(a,b)=>a.position-b.position
  const newest=(a,b)=>b.updated.localeCompare(a.updated)
@@ -273,7 +247,7 @@ export function renderDesk(cards,entries,project,full,kit,decisionCards=cards,ma
           <strong>${esc(selectedWork.title)}</strong>
           <button type="button" class="work-open-btn" data-card="${esc(selectedWork.id)}">상세/편집</button>
         </div>
-        <div class="work-detail-meta">${esc(kit.roleBy(selectedWork.role)?.name||selectedWork.role||'일반')} · ${esc(selectedWork.agentName||(selectedWork.managerKind==='dot'||selectedWork.engine==='dot'||selectedWork.engine==='chat'?'Dot':selectedWork.engine==='codex'?'Codex':'Gemini'))}${selectedWork.updated?' · '+esc(kit.elapsed(selectedWork.updated)):''}</div>
+        <div class="work-detail-meta">${esc(kit.roleBy(selectedWork.role)?.name||selectedWork.role||'일반')} · ${esc(selectedWork.agentName||(selectedWork.engine==='dot'||selectedWork.engine==='chat'?'Dot':selectedWork.engine==='codex'?'Codex':'Gemini'))}${selectedWork.updated?' · '+esc(kit.elapsed(selectedWork.updated)):''}${(selectedWork.effectiveWorkingDirectory||selectedWork.targetProject)?' · 📁 '+esc(selectedWork.effectiveWorkingDirectory||selectedWork.targetProject):''}</div>
         ${selectedWork.status==='doing'?`<div class="work-progress-box">
           <div class="work-progress-head"><span>${esc(selectedWork.liveStep||'실행 중')}</span><b>${selectedWork.progress!=null?Number(selectedWork.progress)+'%':'실행 중'}</b></div>
           ${selectedWork.progress!=null?`<progress max="100" value="${Number(selectedWork.progress)}"></progress>`:`<progress aria-label="실행 중"></progress>`}
@@ -287,7 +261,7 @@ export function renderDesk(cards,entries,project,full,kit,decisionCards=cards,ma
    const sel=selectedWork&&c.id===selectedWork.id?' selected':''
    const hasPct=c.progress!=null&&c.progress!==''
    const st=c.status==='doing'?(hasPct?`${c.progress}%`:'실행 중'):'대기'
-   const isDot=c.managerKind==='dot'||c.engine==='dot'||c.engine==='chat'
+   const isDot=c.engine==='dot'||c.engine==='chat'
    const engCls=isDot?'dot':c.engine==='codex'?'codex':'gemini'
    const agentLabel=c.agentName?c.agentName.split(' (')[0]:(isDot?'Dot':c.engine==='codex'?'Codex':'Gemini')
    const agentTag=`<span class="work-agent-tag ${engCls}">${esc(agentLabel)}</span>`
@@ -300,16 +274,20 @@ export function renderDesk(cards,entries,project,full,kit,decisionCards=cards,ma
      <span class="work-row-state">${st}</span>
    </button>`
  }).join('')
+ const doneList=recentDoneList(cards,entries)
+ const recentDoneHtml=miniDiaryPanel(doneList,kit)
  if(focus)return `<div class="focus-desk">
  <section class="focus-ideas" aria-label="포스트잇 보드"><div class="focus-title"><h2>포스트잇 보드 <b>${drafts.length}</b></h2><div class="focus-title-actions">${sortBtn}${drafts.length?`<button type="button" id="approve-all" class="approve-all-btn">전체 승인 (${drafts.length}개)</button>`:''}</div></div>
  <div class="role-legend"><span class="legend-item"><i class="butter"></i>디자인</span><span class="legend-item"><i class="sky"></i>개발</span><span class="legend-item"><i class="mint"></i>기획</span><span class="legend-item"><i class="lavender"></i>분석</span><span class="legend-item"><i class="peach"></i>문서</span><span class="legend-item"><i class="rose"></i>QA</span></div>
  ${unifiedBoard}${stickyTrashPanel(decisionCards,kit)}</section>
+ ${decisionInbox(decisionCards,kit,manager)}
  <div class="focus-lower"><section class="focus-pipeline" data-dot-drop="1" aria-label="작업 파이프라인">
  <div class="focus-title"><h2>작업 파이프라인 <b>${active.length+queue.length}</b></h2><span>포스트잇 드롭으로 실행 승인</span></div>
  <div class="clip-board"><div class="clipboard-sheet"><div class="queue-info"><span>승인 대기열 <b>${two(queue.length)}</b></span><span>진행 중 <b>${two(active.length)}</b></span></div>
  <div class="drop-hint">${icon('plus')} 실행할 포스트잇을 여기에 놓으세요.</div>${workDetailHtml}<div class="work-list">${workRowsHtml||emptyWork}</div></div></div>
- </section><section class="focus-review" aria-label="의사결정함 및 완료">
- ${decisionInbox(decisionCards,kit,manager)}${miniDiaryPanel(cards,entries,calMonth,calDate,kit)}</section></div></div>`
+ </section><section class="focus-review" aria-label="최근 완료">
+ <div class="focus-title"><h2>최근 완료 <b>${doneList.length}</b></h2><span>항목 클릭 시 상세 팝업</span></div>
+ ${recentDoneHtml}</section></div></div>`
  return decisionInbox(decisionCards,kit,manager)+`<div class="lanes">
  <section class="lane ideas" aria-label="포스트잇"><div class="lane-heading"><h2><b>01</b> 포스트잇</h2><span class="count">${drafts.length}</span>${sortBtn}</div>
     ${unifiedBoard}${add}</section>
@@ -318,7 +296,7 @@ export function renderDesk(cards,entries,project,full,kit,decisionCards=cards,ma
     <div class="queue-info"><span>실행 대기 <b>${two(queue.length)}</b></span><span>진행 중 <b>${two(active.length)}</b></span></div>
     ${workDetailHtml}
     <div class="work-list" aria-label="작업 목록">${workRowsHtml||emptyWork}</div></div></div></section>
- <section class="lane diary-lane" aria-label="완료 다이어리">${title(3,'완료 다이어리',cards.filter(c=>c.status==='done'&&!c.archived).length)}
-   ${miniDiaryPanel(cards,entries,calMonth,calDate,kit)}</section>
+ <section class="lane diary-lane" aria-label="최근 완료">${title(3,'최근 완료',doneList.length)}
+   ${recentDoneHtml}</section>
  </div>`
 }

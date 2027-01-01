@@ -222,6 +222,14 @@ public sealed class BoardStore
 
                     foreach (JsonObject card in drafts)
                     {
+                        (string? resolvedDir, string? dirErr) = ResolveTargetProject(card, projectPath);
+                        if (resolvedDir == null)
+                        {
+                            MarkCardReviewError(card, "invalid_target_project", dirErr ?? "실행 경로가 유효하지 않습니다.", nowIso);
+                            continue;
+                        }
+
+                        card["effectiveWorkingDirectory"] = resolvedDir;
                         card["stage"] = "queued";
                         card["status"] = "todo";
                         card["approvedAt"] = nowIso;
@@ -388,6 +396,7 @@ public sealed class BoardStore
                     string access = body["access"]?.GetValue<string>() ?? "read";
                     string color = body["color"]?.GetValue<string>() ?? "lemon";
                     string project = body["project"]?.GetValue<string>() ?? data["project"]?.GetValue<string>() ?? "";
+                    string targetProject = (body["targetProject"]?.GetValue<string>() ?? "").Trim();
                     JsonObject card = new()
                     {
                         ["id"] = Guid.NewGuid().ToString("N"),
@@ -400,6 +409,7 @@ public sealed class BoardStore
                         ["access"] = access,
                         ["color"] = color,
                         ["project"] = project,
+                        ["targetProject"] = string.IsNullOrWhiteSpace(targetProject) ? null : targetProject,
                         ["status"] = "todo",
                         ["stage"] = "draft",
                         ["archived"] = false,
@@ -454,15 +464,33 @@ public sealed class BoardStore
                     {
                         if (action is "approve" or "dotApprove" or "queue")
                         {
-                            card["stage"] = "queued";
-                            card["status"] = "todo";
-                            card["approvedAt"] = nowIso;
+                            if (body["targetProject"] != null)
+                            {
+                                string tp = (body["targetProject"]?.GetValue<string>() ?? "").Trim();
+                                card["targetProject"] = string.IsNullOrWhiteSpace(tp) ? null : tp;
+                            }
+
                             if (body["prompt"] != null)
                             {
                                 card["prompt"] = body["prompt"]!.DeepClone();
                             }
 
                             ApplySafetyFields(card, body);
+
+                            string boardProj = data["project"]?.GetValue<string>() ?? "";
+                            (string? resolvedDir, string? dirErr) = ResolveTargetProject(card, boardProj);
+                            if (resolvedDir == null)
+                            {
+                                MarkCardReviewError(card, "invalid_target_project", dirErr ?? "실행 경로가 유효하지 않습니다.", nowIso);
+                            }
+                            else
+                            {
+                                card["effectiveWorkingDirectory"] = resolvedDir;
+                                card["stage"] = "queued";
+                                card["status"] = "todo";
+                                card["approvedAt"] = nowIso;
+                                card["error"] = "";
+                            }
                         }
                         else if (action == "discuss")
                         {
@@ -552,6 +580,7 @@ public sealed class BoardStore
                         }
                         else
                         {
+                            bool requiresReapproval = false;
                             if (body["title"] != null)
                             {
                                 card["title"] = body["title"]!.DeepClone();
@@ -559,18 +588,60 @@ public sealed class BoardStore
 
                             if (body["description"] != null)
                             {
+                                string nextDesc = body["description"]?.GetValue<string>() ?? "";
+                                if (!string.Equals(card["prompt"]?.GetValue<string>() ?? "", nextDesc, StringComparison.Ordinal))
+                                {
+                                    requiresReapproval = true;
+                                }
+
                                 card["description"] = body["description"]!.DeepClone();
                                 card["prompt"] = body["description"]!.DeepClone();
                             }
                             else if (body["prompt"] != null)
                             {
+                                string nextPrompt = body["prompt"]?.GetValue<string>() ?? "";
+                                if (!string.Equals(card["prompt"]?.GetValue<string>() ?? "", nextPrompt, StringComparison.Ordinal))
+                                {
+                                    requiresReapproval = true;
+                                }
+
                                 card["description"] = body["prompt"]!.DeepClone();
                                 card["prompt"] = body["prompt"]!.DeepClone();
+                            }
+
+                            if (body["targetProject"] != null)
+                            {
+                                string nextTp = (body["targetProject"]?.GetValue<string>() ?? "").Trim();
+                                string prevTp = (card["targetProject"]?.GetValue<string>() ?? "").Trim();
+                                if (!string.Equals(prevTp, nextTp, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    requiresReapproval = true;
+                                }
+
+                                card["targetProject"] = string.IsNullOrWhiteSpace(nextTp) ? null : nextTp;
+                            }
+
+                            if (body["access"] != null)
+                            {
+                                string nextAcc = (body["access"]?.GetValue<string>() ?? "write").Trim();
+                                if (!string.Equals(card["access"]?.GetValue<string>() ?? "write", nextAcc, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    requiresReapproval = true;
+                                }
+
+                                card["access"] = nextAcc;
                             }
 
                             if (body["role"] != null)
                             {
                                 card["role"] = body["role"]!.DeepClone();
+                            }
+
+                            if (requiresReapproval && card["stage"]?.GetValue<string>() == "queued" && card["status"]?.GetValue<string>() == "todo")
+                            {
+                                card["stage"] = "draft";
+                                card["approvedAt"] = null;
+                                card["effectiveWorkingDirectory"] = null;
                             }
                         }
 
@@ -610,10 +681,8 @@ public sealed class BoardStore
                 if (node is JsonObject c && c["status"]?.GetValue<string>() == "doing")
                 {
                     string eng = c["engine"]?.GetValue<string>() ?? "";
-                    string mgr = c["managerKind"]?.GetValue<string>() ?? "";
                     if (string.Equals(eng, "dot", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(eng, "chat", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(mgr, "dot", StringComparison.OrdinalIgnoreCase))
+                        || string.Equals(eng, "chat", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }
@@ -655,25 +724,72 @@ public sealed class BoardStore
                 return null;
             }
 
-            JsonObject? target = cards
+            HashSet<string> activeWriteDirs = new(StringComparer.OrdinalIgnoreCase);
+            foreach (JsonObject running in cards.OfType<JsonObject>().Where(c => c["status"]?.GetValue<string>() == "doing"))
+            {
+                string runAccess = running["access"]?.GetValue<string>() ?? "write";
+                if (string.Equals(runAccess, "write", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? runDir = running["effectiveWorkingDirectory"]?.GetValue<string>()
+                                     ?? running["targetProject"]?.GetValue<string>()
+                                     ?? running["project"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(runDir))
+                    {
+                        try { activeWriteDirs.Add(Path.GetFullPath(runDir)); } catch { }
+                    }
+                }
+            }
+
+            List<JsonObject> candidates = cards
                 .OfType<JsonObject>()
                 .Where(c => c["status"]?.GetValue<string>() == "todo"
                             && c["stage"]?.GetValue<string>() == "queued"
                             && c["archived"]?.GetValue<bool>() != true
                             && !string.Equals(c["engine"]?.GetValue<string>(), "dot", StringComparison.OrdinalIgnoreCase)
-                            && !string.Equals(c["engine"]?.GetValue<string>(), "chat", StringComparison.OrdinalIgnoreCase)
-                            && !string.Equals(c["managerKind"]?.GetValue<string>(), "dot", StringComparison.OrdinalIgnoreCase))
+                            && !string.Equals(c["engine"]?.GetValue<string>(), "chat", StringComparison.OrdinalIgnoreCase))
                 .OrderBy(c => c["position"]?.GetValue<int>() ?? int.MaxValue)
-                .FirstOrDefault();
+                .ToList();
+
+            string nowIso = DateTimeOffset.UtcNow.ToString("O");
+            JsonObject? target = null;
+            string effectiveDir = "";
+            bool mutated = false;
+
+            foreach (JsonObject cand in candidates)
+            {
+                (string? resolvedDir, string? dirErr) = ResolveTargetProject(cand, "");
+                if (resolvedDir == null)
+                {
+                    MarkCardReviewError(cand, "invalid_target_project", dirErr ?? "실행 경로가 유효하지 않습니다.", nowIso);
+                    mutated = true;
+                    continue;
+                }
+
+                string candAccess = cand["access"]?.GetValue<string>() ?? "write";
+                if (string.Equals(candAccess, "write", StringComparison.OrdinalIgnoreCase) && activeWriteDirs.Contains(resolvedDir))
+                {
+                    continue;
+                }
+
+                target = cand;
+                effectiveDir = resolvedDir;
+                break;
+            }
 
             if (target == null)
             {
+                if (mutated)
+                {
+                    data["revision"] = (data["revision"]?.GetValue<int>() ?? 0) + 1;
+                    WriteUnsafe(data);
+                }
+
                 return null;
             }
 
-            string nowIso = DateTimeOffset.UtcNow.ToString("O");
+            target["effectiveWorkingDirectory"] = effectiveDir;
             target["status"] = "doing";
-            target["liveStep"] = "실행 중";
+            target["liveStep"] = "실행 준비 · 경로 확인";
             target["error"] = "";
             target["updated"] = nowIso;
             target["version"] = (target["version"]?.GetValue<int>() ?? 1) + 1;
@@ -684,7 +800,7 @@ public sealed class BoardStore
                 target["id"]?.GetValue<string>() ?? "",
                 target["title"]?.GetValue<string>() ?? "",
                 target["prompt"]?.GetValue<string>() ?? target["description"]?.GetValue<string>() ?? "",
-                target["project"]?.GetValue<string>() ?? "",
+                effectiveDir,
                 target["access"]?.GetValue<string>() ?? "write",
                 target["engine"]?.GetValue<string>() ?? data["defaultEngine"]?.GetValue<string>() ?? "gemini");
         }
@@ -717,9 +833,34 @@ public sealed class BoardStore
     }
 
     /// <summary>
-    /// Records the completion result or error for a claimed job and moves it to done or review.
+    /// Records the completion result or error for a claimed job and moves it to review (never auto-done).
     /// </summary>
     public void FinishJob(string cardId, string? result, string? error)
+    {
+        bool hasError = !string.IsNullOrWhiteSpace(error);
+        FinishJobWithVerification(
+            cardId,
+            result,
+            error,
+            hasError ? "execution_error" : "awaiting_user_review",
+            hasError ? "오류 확인" : "최종 확인 대기",
+            hasError ? new[] { $"오류: {error}" } : new[] { "결과 내용을 확인한 뒤 완료 처리해 주세요." },
+            Array.Empty<string>(),
+            null);
+    }
+
+    /// <summary>
+    /// Records structured verification results for a finished CLI job. Always routes to review; user confirms to mark done.
+    /// </summary>
+    public void FinishJobWithVerification(
+        string cardId,
+        string? result,
+        string? error,
+        string reviewReasonKey,
+        string reviewReasonLabel,
+        IReadOnlyList<string> checklist,
+        IReadOnlyList<string> changedFiles,
+        string? effectiveWorkingDirectory)
     {
         lock (_lock)
         {
@@ -732,17 +873,34 @@ public sealed class BoardStore
             }
 
             string nowIso = DateTimeOffset.UtcNow.ToString("O");
-            bool hasError = !string.IsNullOrWhiteSpace(error);
-            card["status"] = hasError ? "review" : "done";
-            if (!hasError)
+            bool isError = !string.Equals(reviewReasonKey, "awaiting_user_review", StringComparison.OrdinalIgnoreCase);
+
+            card["status"] = "review";
+            card["reviewReasonKey"] = reviewReasonKey;
+            card["reviewReason"] = reviewReasonLabel;
+            card["liveStep"] = isError ? "오류 확인 필요" : "최종 확인 대기";
+            card["result"] = result ?? "";
+            card["error"] = isError ? (error ?? reviewReasonLabel) : "";
+            if (!string.IsNullOrWhiteSpace(effectiveWorkingDirectory))
             {
-                card["diaryAt"] = nowIso;
+                card["effectiveWorkingDirectory"] = effectiveWorkingDirectory;
             }
 
-            card["progress"] = hasError ? (card["progress"]?.GetValue<int>() ?? 0) : 100;
-            card["liveStep"] = hasError ? "오류 발생" : "완료";
-            card["result"] = result ?? "";
-            card["error"] = error ?? "";
+            JsonArray checklistArr = new();
+            foreach (string item in checklist)
+            {
+                checklistArr.Add(item);
+            }
+
+            card["verificationChecklist"] = checklistArr;
+
+            JsonArray changedArr = new();
+            foreach (string f in changedFiles)
+            {
+                changedArr.Add(f);
+            }
+
+            card["changedFiles"] = changedArr;
             card["updated"] = nowIso;
             card["version"] = (card["version"]?.GetValue<int>() ?? 1) + 1;
 
@@ -756,14 +914,77 @@ public sealed class BoardStore
             {
                 ["at"] = nowIso,
                 ["engine"] = card["engine"]?.GetValue<string>() ?? "gemini",
-                ["result"] = hasError ? "" : (result ?? ""),
-                ["error"] = error ?? ""
+                ["effectiveWorkingDirectory"] = card["effectiveWorkingDirectory"]?.GetValue<string>() ?? "",
+                ["reviewReasonKey"] = reviewReasonKey,
+                ["changedCount"] = changedFiles.Count,
+                ["result"] = result ?? "",
+                ["error"] = isError ? (error ?? reviewReasonLabel) : ""
             });
             data["revision"] = (data["revision"]?.GetValue<int>() ?? 0) + 1;
             WriteUnsafe(data);
         }
 
         OnChanged?.Invoke();
+    }
+
+    private static (string? NormalizedPath, string? Error) ResolveTargetProject(JsonObject card, string fallbackBoardProject)
+    {
+        string raw = (card["effectiveWorkingDirectory"]?.GetValue<string>() ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            raw = (card["targetProject"]?.GetValue<string>() ?? "").Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            raw = (card["project"]?.GetValue<string>() ?? "").Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            raw = (fallbackBoardProject ?? "").Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return (null, "실행 대상 프로젝트 경로가 비어 있습니다.");
+        }
+
+        if (!Path.IsPathRooted(raw))
+        {
+            return (null, $"실행 경로는 절대 경로여야 합니다: {raw}");
+        }
+
+        try
+        {
+            string full = Path.GetFullPath(raw);
+            if (!Directory.Exists(full))
+            {
+                return (null, $"실행 경로가 존재하지 않습니다: {full}");
+            }
+
+            return (full, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"실행 경로를 확인할 수 없습니다 ({raw}): {ex.Message}");
+        }
+    }
+
+    private static void MarkCardReviewError(JsonObject card, string reasonKey, string errorMessage, string nowIso)
+    {
+        card["status"] = "review";
+        card["reviewReasonKey"] = reasonKey;
+        card["reviewReason"] = "오류 확인";
+        card["liveStep"] = "경로 확인 필요";
+        card["error"] = errorMessage;
+        card["verificationChecklist"] = new JsonArray
+        {
+            errorMessage,
+            "카드 상세에서 작업 프로젝트 경로를 수정한 뒤 다시 승인해 주세요."
+        };
+        card["updated"] = nowIso;
+        card["version"] = (card["version"]?.GetValue<int>() ?? 1) + 1;
     }
 
     /// <summary>

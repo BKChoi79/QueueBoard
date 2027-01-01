@@ -224,10 +224,9 @@ function matchesSearch(c,query){
 }
 function renderCards(){
  if(!data)return
- if(page!=='diary'&&diaryPopup.open)diaryPopup.close()
+ if(['roles','archive'].includes(page)&&diaryPopup.open)diaryPopup.close()
  hideStickyDescription()
- const inlineFocus=rememberDiaryFocus($('diary-inline-detail'))
- const stickyTrashOpen=$('sticky-trash-list')?.open,trashOpen=$('diary-trash')?.open,detailScroll=document.querySelector('.diary-detail-scroll')?.scrollTop||0
+ const stickyTrashOpen=$('sticky-trash-list')?.open,trashOpen=$('diary-trash')?.open
  const grid=$('content'),q=$('search').value.trim().toLowerCase()
  const role=$('role').value,engine=$('engine').value,filtered=q||role||engine
  $('clear').hidden=!filtered
@@ -254,7 +253,7 @@ function renderCards(){
  const project=folderName(current)||'Queueboard'
  const ruler=(count,k)=>`<span class="ruler ${k}" aria-hidden="true">${Array.from({length:count},(_,i)=>`<i>${i+1}</i>`).join('')}</span>`
  grid.className='mat'
- grid.innerHTML=ruler(17,'')+ruler(12,'side')+renderDesk(cards,entries,project,page==='diary',tools,boardCards,data.dotManager,dotFocus(),window._selectedWorkId||'',window._diaryMonth||'',window._diaryDate||'',Boolean(window._stickySortByPriority))
+ grid.innerHTML=ruler(17,'')+ruler(12,'side')+renderDesk(cards,entries,project,page==='diary',tools,boardCards,data.dotManager,dotFocus(),window._selectedWorkId||'',Boolean(window._stickySortByPriority))
  if($('sticky-trash-list'))$('sticky-trash-list').open=!!stickyTrashOpen
  if($('approve-all'))$('approve-all').onclick=()=>{
    const count=data.cards.filter(c=>(c.project||'')===(data.project||'')&&c.status==='todo'&&c.stage==='draft'&&!c.archived).length
@@ -262,7 +261,9 @@ function renderCards(){
    if(!window.confirm(`현재 프로젝트의 포스트잇 ${count}개를 모두 작업 파이프라인으로 넘길까요?\n(P1 → P2 → P3 우선순위 순서로 들어갑니다.)`))return
    action({action:'approveAll',project:data.project||''},`${count}개의 포스트잇을 모두 작업 파이프라인으로 넘겼어요!`)
  }
- if(page==='diary'){grid.insertAdjacentHTML('beforeend','<section class="diary-inline-detail" id="diary-inline-detail" aria-label="다이어리 상세"></section>'+diaryTrashPanel(local));drawDiaryDetail();$('diary-trash').open=!!trashOpen;const detail=grid.querySelector('.diary-detail-scroll');if(detail)detail.scrollTop=detailScroll;restoreDiaryFocus($('diary-inline-detail'),inlineFocus)}
+ if(page==='diary'){grid.insertAdjacentHTML('beforeend',diaryTrashPanel(local));$('diary-trash').open=!!trashOpen}
+ updateDiarySelection()
+ syncDiaryPopup()
 }
 function resetFilters(){
  for(const id of ['role','engine','search'])$(id).value=''
@@ -809,6 +810,80 @@ function appendLinks(parent,text){
 function linkText(text){
  const box=document.createElement('div');appendLinks(box,text);return box.innerHTML
 }
+function renderWikiInline(text){
+ const safe=esc(text||'')
+ return safe
+   .replace(/`([^`\n]+)`/g,'<code class="wiki-code">$1</code>')
+   .replace(/\*\*([^\n*]+)\*\*/g,'<strong>$1</strong>')
+   .replace(/(https?:\/\/[^\s<;]+)/g,u=>{
+     let label='링크 열기'
+     try{
+       const url=new URL(u)
+       label=url.hostname.replace(/^www\./,'')+(u.includes('/download')?' 파일 열기':'')
+     }catch{}
+     return '<a class="wiki-link-pill" href="'+u+'" target="_blank" rel="noopener noreferrer" title="'+u+'">🔗 '+esc(label)+' ↗</a>'
+   })
+   .replace(/([A-Za-z]:\\[^\s<,;'`"()]+)/g,p=>{
+     const clean=p.replace(/[.,;)]+$/,'')
+     const name=clean.replace(/\\+$/,'').split('\\').pop()||clean
+     const isDir=clean.endsWith('\\')||!/\.[A-Za-z0-9]{1,5}$/.test(clean)
+     return '<button type="button" class="wiki-link-pill" data-open-local="'+clean+'" title="'+clean+'">'+(isDir?'📁 ':'📄 ')+name+' ↗</button>'
+   })
+}
+function renderWikiImages(text,project,extraDir=''){
+ const matches=[...String(text||'').matchAll(/(?:[A-Za-z]:[\\/][^\s'"`<>(),;]+|[A-Za-z0-9_.\-/\\]+)\.(?:png|jpg|jpeg|webp|gif)\b/gi)]
+ if(!matches.length)return ''
+ const seen=new Set()
+ const items=[]
+ for(const m of matches){
+   const p=m[0]
+   if(seen.has(p))continue
+   seen.add(p)
+   const url='/api/local-image?path='+encodeURIComponent(p)+'&project='+encodeURIComponent(project||'')+(extraDir?'&dir='+encodeURIComponent(extraDir):'')
+   const name=p.split(/[\\/]/).pop()||p
+   items.push('<a class="wiki-img-card" href="'+esc(url)+'" target="_blank" rel="noopener" title="'+esc(p)+'"><img src="'+esc(url)+'" alt="'+esc(name)+'" loading="lazy" onerror="this.closest(\'.wiki-img-card\').remove()"><span>'+esc(name)+'</span></a>')
+ }
+ return items.length?'<div class="wiki-img-strip">'+items.join('')+'</div>':''
+}
+function renderWikiBodyLines(text){
+ const sents=String(text||'').split(/(?<=[.다요!?])\s+/).filter(Boolean)
+ if(sents.length<=2)return '<p class="wiki-p">'+renderWikiInline(text)+'</p>'
+ return '<ul class="wiki-sublist">'+sents.map(s=>'<li>'+renderWikiInline(s)+'</li>').join('')+'</ul>'
+}
+function renderWikiText(text,project=''){
+ const dirMatch=/([A-Za-z]:\\[^\s<,;'`"()]+)\\/.exec(String(text||''))
+ const extraDir=dirMatch?dirMatch[1]:''
+ const lines=String(text||'').replace(/\r\n/g,'\n').split('\n')
+ const out=[]
+ let inList=false
+ const closeList=()=>{if(inList){out.push('</ul>');inList=false}}
+ for(const raw of lines){
+   const line=raw.trim()
+   if(!line){closeList();continue}
+   const mdH=/^#{1,4}\s+(.+)$/.exec(line)
+   if(mdH){closeList();out.push('<h4 class="wiki-h">'+renderWikiInline(mdH[1])+'</h4>');continue}
+   const numCard=/^([0-9]+)[.)]\s+([^:：\n]{1,36})\s*[:：]\s*(.+)$/.exec(line)
+   if(numCard){
+     closeList()
+     out.push('<div class="wiki-item-card"><div class="wiki-item-head"><span class="wiki-sec">'+esc(numCard[1])+'</span><strong>'+esc(numCard[2])+'</strong></div><div class="wiki-item-body">'+renderWikiBodyLines(numCard[3])+renderWikiImages(numCard[3],project,extraDir)+'</div></div>')
+     continue
+   }
+   const secH=/^([A-Z]\.|[0-9]+\.)\s+(.+)$/.exec(line)
+   if(secH&&line.length<70){closeList();out.push('<h4 class="wiki-h"><span class="wiki-sec">'+esc(secH[1])+'</span> '+renderWikiInline(secH[2])+'</h4>');continue}
+   const callout=/^(실제 수정 대상|목표|완료 기준|세부 작업|핵심 반영|검증 사유|중요 점검)\s*[:：]\s*(.+)$/.exec(line)
+   if(callout){closeList();out.push('<div class="wiki-callout"><strong>'+esc(callout[1])+'</strong><span>'+renderWikiInline(callout[2])+'</span>'+renderWikiImages(callout[2],project,extraDir)+'</div>');continue}
+   const bullet=/^[-•*]\s+(.+)$/.exec(line)
+   if(bullet){
+     if(!inList){out.push('<ul class="wiki-list">');inList=true}
+     out.push('<li>'+renderWikiInline(bullet[1])+renderWikiImages(bullet[1],project,extraDir)+'</li>')
+     continue
+   }
+   closeList()
+   out.push((line.length>140?renderWikiBodyLines(line):'<p class="wiki-p">'+renderWikiInline(line)+'</p>')+renderWikiImages(line,project,extraDir))
+ }
+ closeList()
+ return '<div class="wiki-doc">'+out.join('')+'</div>'
+}
 function renderResult(text){
  const box=document.createElement('div')
  for(const [i,block] of String(text||'').split(String.fromCharCode(96,96,96)).entries()){
@@ -1032,7 +1107,7 @@ function draftDialog(c){
  const heading=primary?'이 포스트잇의 대화':`프롬프트 다듬기 · ${room} ${advisor==='chat'?'(이 채팅)':'(자동)'}`
  const advice=Object.entries(c.suggestions||{}).map(([k,v])=>`<details class="advice"><summary>${names[k]} 의견</summary><p class="description">${esc(v)}</p></details>`).join('')
  let body=`<div class="steps">${steps}</div>
-   <div class="draft-intro"><h3>${esc(c.title)}</h3><p class="description">${linkText(c.description)}</p>
+   <div class="draft-intro"><h3>${esc(c.title)}</h3>${renderWikiText(c.description,c.effectiveWorkingDirectory||c.targetProject||c.project||state?.project||'')}
    ${c.feedback?`<p class="description">수정 의견 · ${esc(c.feedback)}</p>`:''}
    <small>${esc(roleBy(c.role).name)} · 승인 후 ${esc(target)}${c.project?(c.access==='write'?' · 파일 수정 허용':' · 읽기 전용'):''}</small></div>
    ${primary?primaryFields(primary):''}${priorDialogues(c,true)}
@@ -1138,7 +1213,7 @@ function managerOverview(c){
    <div class="manager-room">${icon('chat')}<b>${esc(c.chatName||'총괄 채팅')}</b></div>
    <small>${c.status==='todo'?'등록':'시작'} ${start} · ${latest}</small>
    <div class="project-path">${icon('folder')}<span>${esc(c.project)}</span></div>
-   <h3>${esc(c.title)}</h3><p class="description">${linkText(c.description)}</p>
+   <h3>${esc(c.title)}</h3>${renderWikiText(c.description,c.effectiveWorkingDirectory||c.targetProject||c.project||state?.project||'')}
    ${message?`<p class="note">${esc(c.message)}</p>`:''}</section>`
 }
 function managerOutcome(c,part="all"){
@@ -1225,7 +1300,7 @@ async function rollbackClick(id){
    if(!window.confirm('다음 파일을 이 작업 시작 전 상태로 복원할까요?\n'+preview.files.join('\n')))return
    await post({...payload,action:'rollback',confirmed:true})
    await refresh(true)
-   if(page==='diary')await openDiaryDetail(id);else await openCard(id)
+   if(diaryPopup.open||page==='diary')await openDiaryDetail(id);else await openCard(id)
    toast('원본 파일을 복원했습니다.')
  }catch(e){toast(e.message);await refresh(true)}
 }
@@ -1285,32 +1360,46 @@ function display(c){
      : [c.reviewReason||c.liveStep||c.result||'작업 결과와 실제 화면을 확인한 뒤 완료 처리해 주세요.'].filter(Boolean)
    const checkListHtml=`<section class="verify-panel"><div class="verify-head"><span class="verify-badge ${hasErr?'err':'wait'}">${esc(reasonLabel)}</span><strong>확인할 항목</strong></div><ul class="verify-list">${checks.map(item=>`<li>${esc(String(item))}</li>`).join('')}</ul></section>`
    body+=checkListHtml
+   const reviewRes=c.result||(c.attempts&&c.attempts.length?c.attempts[c.attempts.length-1].result:'')||''
+   const reviewProj=c.effectiveWorkingDirectory||c.targetProject||c.project||state?.project||''
    if(hasErr)body+=`<div class="error">${esc(reviewMessage(c))}</div>`
-   else if(c.result)body+=`<div class="history">${esc(c.result)}</div>`
-   body+=`<details><summary>원래 요청 보기 및 수정</summary>${editor(c).replace('autofocus','')}</details>`
+   if(reviewRes)body+=`<section class="review-result-box"><h4>AI 작업 결과 요약</h4>${renderWikiText(reviewRes,reviewProj)}</section>`
+   body+=screenshotPanel(c)
+   let extraHtml=`<details><summary>원래 요청 보기 및 수정</summary>${editor(c).replace('autofocus','')}</details>`
+   extraHtml+=`<div id="run-sources">${sourcePanel(c)}</div>`+pipelinePanel(c)+safetyPanel(c)
+   if(c.prompt)extraHtml+=`<details><summary>승인한 프롬프트</summary><p class="description">${esc(c.prompt)}</p></details>`
+   const showHistory=c.attempts.length>1||c.archived
+   extraHtml+=cardDialogues(c,showHistory)
+   if(showHistory)extraHtml+=historyPanel(c)
+   if(retry){
+     form.dataset.context=c.result?'yes':'no'
+     extraHtml+='<small>수정과 재시도도 초안으로 돌아가요. 다시 대화하고 승인해야 실행돼요.</small>'
+     extraHtml+=feedback(done?'':c.feedback,done)+workFields(c.engine,c.project,c)+projectFields(c.project,c.access,c)
+   }
+   body+=`<details class="review-extra"><summary>상세 정보 · 재실행/피드백 옵션</summary>${extraHtml}</details>`
  }else{
-   body+=`<div><h3>${esc(c.title)}</h3><p class="description">${linkText(c.description)}</p></div>`
- }
- if(done||review)body+=`<div id="run-sources">${sourcePanel(c)}</div>`
- else body+=sourcePanel(c)
- body+=pipelinePanel(c)+safetyPanel(c)
- if(c.prompt)body+=`<details><summary>승인한 프롬프트</summary><p class="description">${esc(c.prompt)}</p></details>`
- const showHistory=!review||c.attempts.length>1||c.archived
- body+=cardDialogues(c,showHistory)
- if(showHistory)body+=historyPanel(c)
- if(!active&&primary)body+=primaryFields(primary)
- if(retry){
-   form.dataset.context=c.result?'yes':'no'
-   body+='<small>수정과 재시도도 초안으로 돌아가요. 다시 대화하고 승인해야 실행돼요.</small>'
-   body+=feedback(done?'':c.feedback,done)+workFields(c.engine,c.project,c)+projectFields(c.project,c.access,c)
- }else if(c.status==='doing'||(active&&todo)){
-   if(c.feedback)body+=`<div class="history">수정 요청 · ${esc(c.feedback)}</div>`
-   if(c.engine==='chat'){
-     const room=esc(c.chatName||'연결된 대화')
-     const guide=c.dispatch==='blocked'?'계정과 연결된 프로젝트를 확인하고 카드를 다시 저장해 주세요.':
-       '자동으로 시작하지 않으면 해당 채팅방에서 “보드 확인해 줘”라고 말해 주세요.'
-     body+=`<p class="note">${room} · ${todo?chatStatus(c):'채팅에서 진행 중'}<br>${todo?guide:'결과를 저장하면 완료로 옮겨요.'}</p>`
-   }else body+=`<p class="note">${todo?'대기열 순서대로 처리해요.':'AI가 결과를 작성하고 있어요. 작업이 끝나면 이 창에서 바로 볼 수 있어요.'}</p>`
+   body+=`<div><h3>${esc(c.title)}</h3>${renderWikiText(c.description,c.effectiveWorkingDirectory||c.targetProject||c.project||state?.project||'')}</div>`
+   if(done)body+=`<div id="run-sources">${sourcePanel(c)}</div>`
+   else body+=sourcePanel(c)
+   body+=pipelinePanel(c)+safetyPanel(c)
+   if(c.prompt)body+=`<details><summary>승인한 프롬프트</summary><p class="description">${esc(c.prompt)}</p></details>`
+   const showHistory=!review||c.attempts.length>1||c.archived
+   body+=cardDialogues(c,showHistory)
+   if(showHistory)body+=historyPanel(c)
+   if(!active&&primary)body+=primaryFields(primary)
+   if(retry){
+     form.dataset.context=c.result?'yes':'no'
+     body+='<small>수정과 재시도도 초안으로 돌아가요. 다시 대화하고 승인해야 실행돼요.</small>'
+     body+=feedback(done?'':c.feedback,done)+workFields(c.engine,c.project,c)+projectFields(c.project,c.access,c)
+   }else if(c.status==='doing'||(active&&todo)){
+     if(c.feedback)body+=`<div class="history">수정 요청 · ${esc(c.feedback)}</div>`
+     if(c.engine==='chat'){
+       const room=esc(c.chatName||'연결된 대화')
+       const guide=c.dispatch==='blocked'?'계정과 연결된 프로젝트를 확인하고 카드를 다시 저장해 주세요.':
+         '자동으로 시작하지 않으면 해당 채팅방에서 “보드 확인해 줘”라고 말해 주세요.'
+       body+=`<p class="note">${room} · ${todo?chatStatus(c):'채팅에서 진행 중'}<br>${todo?guide:'결과를 저장하면 완료로 옮겨요.'}</p>`
+     }else body+=`<p class="note">${todo?'대기열 순서대로 처리해요.':'AI가 결과를 작성하고 있어요. 작업이 끝나면 이 창에서 바로 볼 수 있어요.'}</p>`
+   }
  }
  let foot=button('cancel','닫기')
  if(c.status==='doing'&&c.engine==='chat')foot=button('release-chat','결과 대기 종료','left')+foot
@@ -1369,6 +1458,7 @@ function settings(){
 document.querySelector('nav').onclick=e=>{
  const b=e.target.closest('[data-page]')
  if(!data||!b)return
+ if(diaryPopup.open)diaryPopup.close()
  page=b.dataset.page
  resetFilters()
  render()
@@ -1777,8 +1867,9 @@ function diaryBody(c){
    return '<div class="manager-details"><div class="diary-result-first">'+managerOutcome(c,'result')+'</div>'+screenshotPanel(c)+managerOverview(c)+followupPanel(c)+managerOutcome(c,'checks')+safetyPanel(c)+(tasks?'<section class="plan">'+tasks+'</section>':'')+managerFiles(c.files)+sourcePanel(c)+managerEvents(c.events)+(c.stickyFeedback?.length?'<section class="diary-feedback-panel"><h3>실행 전 기획 수정 이력</h3><div class="diary-feedback-history">'+feedbackRows(c,true,false)+'</div></section>':'')+'</div>'
  }
  const runs=c.attempts||[],latest=runs.at(-1)
- return '<section><h3>작업 내용</h3><p class="description">'+linkText(c.description||'')+'</p></section>'+
-   (c.result||latest?.result?'<section><h3>작업 결과</h3><div class="result-text">'+renderResult(c.result||latest.result)+'</div></section>':'')+
+ const wikiProj=c.effectiveWorkingDirectory||c.targetProject||c.project||data?.project||''
+ return '<section><h3>작업 내용</h3>'+renderWikiText(c.description||'',wikiProj)+'</section>'+
+   (c.result||latest?.result?'<section><h3>작업 결과</h3>'+renderWikiText(c.result||latest.result,wikiProj)+'</section>':'')+
    (c.error||latest?.error?'<div class="error">'+esc(c.error||latest.error)+'</div>':'')+
    pipelinePanel(c)+safetyPanel(c)+sourcePanel(c)+managerFiles(c.files)+screenshotPanel(c)+
    runs.slice(0,-1).reverse().map(run=>'<details><summary>'+esc(stamp(run.finished))+' · 이전 결과</summary><div class="result-text">'+renderResult(run.result||run.error||'')+'</div></details>').join('')
@@ -1788,20 +1879,18 @@ function diaryTrashPanel(cards){
  const rows=list.map(c=>'<div class="trash-entry"><div><strong>'+esc(c.title)+'</strong><small>완료 '+esc(stamp(c.diaryAt))+'</small></div><button type="button" data-diary-restore="'+esc(c.id)+'">복구</button></div>').join('')
  return '<details class="diary-trash" id="diary-trash"><summary>휴지통 <b>'+list.length+'</b></summary><div class="diary-trash-list">'+(rows||'<p>삭제한 완료 기록이 없어요.</p>')+'</div></details>'
 }
-function rememberDiaryFocus(panel){
- const el=document.activeElement
- if(!panel?.contains(el))return null
- if(el.matches('[data-feedback-input]'))return {feedback:el.dataset.feedbackInput,start:el.selectionStart,end:el.selectionEnd,direction:el.selectionDirection}
- if(el.matches('[data-diary-popup]'))return {opener:el.dataset.diaryPopup}
- return null
+function findCompletedCard(id){
+ if(!id||!data)return null
+ return data.cards.find(c=>c.id===id&&(c.project||'')===(data.project||'')&&((c.diaryAt&&!c.diaryTrashedAt)||(c.status==='done'&&!c.archived)))||null
 }
-function restoreDiaryFocus(panel,state){
- if(!panel||!state||diaryPopup.open||dialog.open)return
- const el=state.feedback?Array.from(panel.querySelectorAll('[data-feedback-input]')).find(x=>x.dataset.feedbackInput===state.feedback):
-   Array.from(panel.querySelectorAll('[data-diary-popup]')).find(x=>x.dataset.diaryPopup===state.opener)
- if(!el||el.disabled)return
- el.focus({preventScroll:true})
- if(state.feedback)el.setSelectionRange(state.start,state.end,state.direction)
+function updateDiarySelection(){
+ const activeId=diaryPopup.open?diaryPopup.dataset.card:null
+ $('content').querySelectorAll('.full-book .entry[data-card], .done-row[data-diary-open]').forEach(row=>{
+   const id=row.dataset.card||row.dataset.diaryOpen
+   const active=!!activeId&&id===activeId
+   row.classList.toggle('diary-selected',active)
+   row.setAttribute('aria-pressed',String(active))
+ })
 }
 let diaryPopupMarkup=''
 function paintDiaryPopup(card,body,initial=false){
@@ -1810,6 +1899,10 @@ function paintDiaryPopup(card,body,initial=false){
  const prior=initial?0:scroll.scrollTop
  $('diary-popup-title').textContent=card.title
  if(initial||diaryPopupMarkup!==body){content.innerHTML=body;diaryPopupMarkup=body}
+ const canTrash=Boolean(card.diaryAt&&!card.diaryTrashedAt&&card.status==='done')
+ const canAddToDiary=Boolean(!card.diaryAt&&card.status==='done'&&!card.archived)
+ $('diary-popup-trash').hidden=!canTrash
+ $('diary-popup-to-diary').hidden=!canAddToDiary
  // Keep the actual focused textarea alive during board refreshes; update only its history/status.
  const markup=diaryFeedbackPanel(card)
  const panel=slot.querySelector('[data-feedback-panel]')
@@ -1824,50 +1917,47 @@ function paintDiaryPopup(card,body,initial=false){
  }
  scroll.scrollTop=prior
 }
-function openDiaryPopup(id){
- const card=data?.cards.find(c=>c.id===id&&c.project===data.project&&c.diaryAt&&!c.diaryTrashedAt)
- if(!card||diaryDetailId!==id||diaryDetailBusy||diaryDetailError||diaryDetailData?.id!==id||dialog.open||diaryPopup.open)return
- diaryPopup.dataset.card=id
- paintDiaryPopup(card,diaryBody(diaryDetailData),true)
- diaryPopup.showModal()
- $('diary-popup-scroll').focus({preventScroll:true})
+function syncDiaryPopup(){
+ if(!diaryPopup.open||!diaryPopup.dataset.card)return
+ const id=diaryPopup.dataset.card
+ const card=findCompletedCard(id)
+ if(!card){diaryPopup.close();return}
+ if(diaryDetailBusy)return
+ const body=diaryDetailError?'<p class="error">'+esc(diaryDetailError)+'</p>':diaryDetailData?.id===id?diaryBody(diaryDetailData):'<p class="diary-placeholder">기록을 불러오는 중…</p>'
+ paintDiaryPopup(card,body,false)
 }
 $('diary-popup-close').onclick=$('diary-popup-dismiss').onclick=()=>diaryPopup.close()
+$('diary-popup-trash').onclick=()=>{
+ const id=diaryPopup.dataset.card
+ const card=data?.cards.find(c=>c.id===id&&(c.project||'')===(data.project||'')&&c.diaryAt&&!c.diaryTrashedAt&&c.status==='done')
+ if(!card)return toast('완료 기록 상태가 바뀌었어요. 새로고침해 주세요.')
+ if(!window.confirm('선택한 완료 기록을 휴지통으로 옮길까요? 나중에 복구할 수 있어요.'))return
+ diaryPopup.close()
+ action({action:'diaryTrash',id,version:card.version,project:data.project},'완료 기록을 휴지통으로 옮겼어요.')
+}
+$('diary-popup-to-diary').onclick=()=>{
+ const id=diaryPopup.dataset.card
+ const card=data?.cards.find(c=>c.id===id&&(c.project||'')===(data.project||'')&&!c.diaryAt&&c.status==='done'&&!c.archived)
+ if(!card)return toast('작업 상태가 바뀌었어요. 새로고침해 주세요.')
+ action({action:'diary',id,version:card.version,project:data.project},'오늘의 다이어리에 기록했어요.')
+}
 diaryPopup.addEventListener('close',()=>{
  if(diaryPopup.open)return
  const id=diaryPopup.dataset.card
  delete diaryPopup.dataset.card
+ diaryDetailRequest++;diaryDetailId=null;diaryDetailData=null;diaryDetailBusy=false;diaryDetailError=''
  diaryPopupMarkup=''
  if($('toast').parentElement===diaryPopup)(dialog.open?dialog:document.body).append($('toast'))
- if(!dialog.open&&page==='diary'&&diaryDetailId===id)
-  restoreDiaryFocus($('diary-inline-detail'),{opener:id})
+ updateDiarySelection()
+ if(!dialog.open&&id){
+   const opener=Array.from($('content').querySelectorAll('.full-book .entry[data-card], .done-row[data-diary-open]')).find(x=>(x.dataset.card||x.dataset.diaryOpen)===id)
+   opener?.focus({preventScroll:true})
+ }
 })
 diaryPopup.addEventListener('click',e=>{
  const rollback=e.target.closest('[data-rollback-card]')
  if(rollback)rollbackClick(rollback.dataset.rollbackCard)
 })
-function drawDiaryDetail(resetScroll=false){
- const panel=$('diary-inline-detail')
- if(!panel)return
- const card=diaryDetailId&&data?.cards.find(c=>c.id===diaryDetailId&&c.project===data.project&&c.diaryAt&&!c.diaryTrashedAt)
- if(!card){diaryDetailId=null;diaryDetailData=null}
- $('content').querySelectorAll('.full-book .entry').forEach(row=>{
-   const active=!!card&&row.dataset.card===card.id
-   row.classList.toggle('diary-selected',active)
-   row.setAttribute('aria-pressed',String(active))
- })
- const title=card?esc(card.title):'읽은 기록의 상세 내역'
- const body=card?(diaryDetailBusy?'<p class="diary-placeholder">기록을 불러오는 중…</p>':diaryDetailError?'<p class="error">'+esc(diaryDetailError)+'</p>':diaryDetailData?diaryBody(diaryDetailData):'<p class="diary-placeholder">기록을 선택해 주세요.</p>'):'<p class="diary-placeholder">책의 일일 기록을 클릭하면 여기에 작업 내용과 결과가 표시됩니다.</p>'
- const active=rememberDiaryFocus(panel)
- const old=panel.querySelector('.diary-detail-scroll')
- const scroll=resetScroll?0:(old?.scrollTop||0)
- const popupButton=card?'<button type="button" class="diary-popup-button" data-diary-popup="'+esc(card.id)+'" aria-haspopup="dialog" '+(diaryDetailBusy||diaryDetailError||diaryDetailData?.id!==card.id?'disabled':'')+'>팝업으로 보기</button>':'' 
- panel.innerHTML='<header><div><span>WORK DETAILS</span><h3>'+title+'</h3></div>'+(card?'<div class="detail-buttons">'+popupButton+'<button type="button" data-diary-trash="'+esc(card.id)+'" class="diary-trash-button">삭제</button><button type="button" data-diary-close aria-label="상세 접기">접기</button></div>':'')+'</header><div class="diary-detail-scroll" tabindex="0" aria-label="작업 상세 내용">'+body+'</div>'+diaryFeedbackPanel(card)
- if(old)panel.querySelector('.diary-detail-scroll').scrollTop=scroll
- panel.classList.toggle('has-detail',!!card)
- restoreDiaryFocus(panel,active)
- if(diaryPopup.open)paintDiaryPopup(card,body)
-}
 function openDiaryRecord(id){
  const record=relatedCard(id,data?.project)
  if(!record?.diaryAt||record.diaryTrashedAt)return toast('원본 완료 기록을 열 수 없습니다.')
@@ -1889,44 +1979,52 @@ document.addEventListener('click',e=>{
  else if(relatedCard(id,data?.project)){if(diaryPopup.open)diaryPopup.close();openCard(id)}
 },true)
 async function openDiaryDetail(id){
+ const card=findCompletedCard(id)
+ if(!card)return
+ if(dialog.open)dialog.close()
  const ticket=++diaryDetailRequest
  diaryDetailId=id;diaryDetailData=null;diaryDetailError='';diaryDetailBusy=true
- drawDiaryDetail(true)
- if(!diaryPopup.open)$('diary-inline-detail')?.scrollIntoView({block:'nearest',behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+ diaryPopup.dataset.card=id
+ paintDiaryPopup(card,'<p class="diary-placeholder">기록을 불러오는 중…</p>',true)
+ if(!diaryPopup.open)diaryPopup.showModal()
+ $('diary-popup-scroll').focus({preventScroll:true})
+ updateDiarySelection()
  try{
    const record=await request('/api/card/'+id)
-   if(ticket!==diaryDetailRequest||diaryDetailId!==id)return
+   if(ticket!==diaryDetailRequest||diaryDetailId!==id||!diaryPopup.open)return
    diaryDetailData=record
-   if(!record.diaryReadAt&&record.diaryAt&&!record.diaryTrashedAt&&page==='diary'&&data.project===record.project){
+   diaryDetailBusy=false
+   paintDiaryPopup(findCompletedCard(id)||record,diaryBody(record),true)
+   if(!record.diaryReadAt&&record.diaryAt&&!record.diaryTrashedAt&&(data.project||'')===(record.project||'')){
      try{
-       const marked=await request('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Queueboard':'1'},body:JSON.stringify({action:'diaryRead',id,version:record.version,project:record.project})})
+       await request('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Queueboard':'1'},body:JSON.stringify({action:'diaryRead',id,version:record.version,project:record.project})})
        if(ticket===diaryDetailRequest&&diaryDetailId===id)await refresh(true)
      }catch(e){toast('확인 상태를 저장하지 못했어요. 기록을 다시 열어주세요.')}
    }
- }catch(e){if(ticket===diaryDetailRequest)diaryDetailError=e.message}
- finally{
-   if(ticket===diaryDetailRequest){diaryDetailBusy=false;drawDiaryDetail(true)}
+ }catch(e){
+   if(ticket===diaryDetailRequest){
+     diaryDetailError=e.message
+     diaryDetailBusy=false
+     syncDiaryPopup()
+   }
  }
 }
 $('content').onclick=e=>{
  if(e.target.closest('a[href]'))return
- const expand=e.target.closest('[data-diary-popup]')
- if(expand){openDiaryPopup(expand.dataset.diaryPopup);return}
  const rollback=e.target.closest('[data-rollback-card]')
  if(rollback){rollbackClick(rollback.dataset.rollbackCard);return}
  const stickyRestore=e.target.closest('[data-sticky-restore]')
  if(stickyRestore){const card=data.cards.find(c=>c.id===stickyRestore.dataset.stickyRestore&&c.project===data.project&&c.stage==='trashed');if(card)action({action:'dotRestore',id:card.id,version:card.version},'포스트잇을 복구했어요.');return}
- const trash=page==='diary'&&e.target.closest('[data-diary-trash]')
  const restore=page==='diary'&&e.target.closest('[data-diary-restore]')
- if(trash||restore){
-  const id=trash?trash.dataset.diaryTrash:restore.dataset.diaryRestore
+ if(restore){
+  const id=restore.dataset.diaryRestore
   const card=data.cards.find(c=>c.id===id&&c.project===data.project&&c.diaryAt&&c.status==='done')
   if(!card)return toast('완료 기록 상태가 바뀌었어요. 새로고침해 주세요.')
-  if(trash&&!window.confirm('선택한 완료 기록을 휴지통으로 옮길까요? 나중에 복구할 수 있어요.'))return
-  action({action:trash?'diaryTrash':'diaryRestore',id,version:card.version,project:data.project},trash?'완료 기록을 휴지통으로 옮겼어요.':'완료 기록을 복구했어요.')
+  action({action:'diaryRestore',id,version:card.version,project:data.project},'완료 기록을 복구했어요.')
   return
  }
- if(page==='diary'&&e.target.closest('[data-diary-close]')){diaryDetailRequest++;diaryDetailId=null;diaryDetailData=null;diaryDetailBusy=false;drawDiaryDetail();return}
+ const diaryOpen=e.target.closest('[data-diary-open]')
+ if(diaryOpen){openDiaryDetail(diaryOpen.dataset.diaryOpen);return}
  const entry=page==='diary'&&e.target.closest('.full-book .entry[data-card]')
  if(entry){openDiaryDetail(entry.dataset.card);return}
  const book=e.target.closest('[data-book]')?.dataset.book
@@ -1937,10 +2035,6 @@ $('content').onclick=e=>{
  }
  const sortBtn=e.target.closest('[data-sticky-sort]')
  if(sortBtn){window._stickySortByPriority=!window._stickySortByPriority;renderCards();return}
- const calDayBtn=e.target.closest('[data-cal-day]')
- if(calDayBtn){window._diaryDate=calDayBtn.dataset.calDay;renderCards();return}
- const calMonthBtn=e.target.closest('[data-cal-month]')
- if(calMonthBtn){window._diaryMonth=calMonthBtn.dataset.calMonth;renderCards();return}
  const workBtn=e.target.closest('[data-work-select]')
  if(workBtn){window._selectedWorkId=workBtn.dataset.workSelect;renderCards();return}
  const el=e.target.closest('[data-card],[data-role],[data-add]')
@@ -1982,6 +2076,11 @@ document.addEventListener('keydown',e=>{
   e.preventDefault()
   $('search').focus()
  }
+})
+document.addEventListener('click',e=>{
+ const btn=e.target.closest('[data-open-local]')
+ if(!btn)return
+ fetch('/api/open-local',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:btn.dataset.openLocal})})
 })
 refresh()
 setInterval(()=>refresh(),1800)

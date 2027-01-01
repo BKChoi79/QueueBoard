@@ -83,14 +83,18 @@
 </dialog>
 <dialog id="diary-popup" aria-labelledby="diary-popup-title">
   <header class="dialog-heading diary-popup-heading">
-    <div><small>WORK DETAILS · 확대 보기</small><h2 id="diary-popup-title"></h2></div>
+    <div><small>WORK DETAILS</small><h2 id="diary-popup-title"></h2></div>
     <button type="button" class="square" id="diary-popup-close" aria-label="팝업 닫기"><i data-icon="close"></i></button>
   </header>
   <section id="diary-popup-scroll" tabindex="0" aria-label="작업 상세 내용">
     <div id="diary-popup-body"></div>
     <div id="diary-popup-feedback"></div>
   </section>
-  <footer class="actions"><button type="button" class="secondary" id="diary-popup-dismiss">닫기</button></footer>
+  <footer class="actions">
+    <button type="button" class="secondary left diary-trash-button" id="diary-popup-trash" hidden>삭제</button>
+    <button type="button" class="primary" id="diary-popup-to-diary" hidden>다이어리에 넣기</button>
+    <button type="button" class="secondary" id="diary-popup-dismiss">닫기</button>
+  </footer>
 </dialog>
 <div id="toast" role="status" hidden></div>
 </body>
